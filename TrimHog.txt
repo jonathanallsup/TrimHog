@@ -1,0 +1,112 @@
+# Improved Memory Trimmer - Safer and more effective
+# Run as Administrator for best results
+
+# Check for admin rights
+$isAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $isAdmin) {
+    Write-Warning "Not running as Administrator - many processes will fail with access denied."
+    Write-Host "Consider running PowerShell as Admin for better results.`n"
+}
+
+# Enable SeDebugPrivilege to access more processes
+function Enable-SeDebugPrivilege {
+    $token = [System.Diagnostics.Process]::GetCurrentProcess().Handle
+    $priv = "SeDebugPrivilege"
+    $advapi = @"
+        using System;
+        using System.Runtime.InteropServices;
+        public class Advapi32 {
+            [DllImport("advapi32.dll", SetLastError=true)]
+            public static extern bool OpenProcessToken(IntPtr ProcessHandle, int DesiredAccess, out IntPtr TokenHandle);
+            [DllImport("advapi32.dll", SetLastError=true)]
+            public static extern bool LookupPrivilegeValue(string lpSystemName, string lpName, out LUID lpLuid);
+            [DllImport("advapi32.dll", SetLastError=true)]
+            public static extern bool AdjustTokenPrivileges(IntPtr TokenHandle, bool DisableAllPrivileges, ref TOKEN_PRIVILEGES NewState, int BufferLength, IntPtr PreviousState, IntPtr ReturnLength);
+            [StructLayout(LayoutKind.Sequential)]
+            public struct LUID { public uint LowPart; public int HighPart; }
+            [StructLayout(LayoutKind.Sequential)]
+            public struct LUID_AND_ATTRIBUTES { public LUID Luid; public uint Attributes; }
+            [StructLayout(LayoutKind.Sequential)]
+            public struct TOKEN_PRIVILEGES { public uint PrivilegeCount; public LUID_AND_ATTRIBUTES Privileges; }
+        }
+"@
+    Add-Type $advapi
+    $TOKEN_ADJUST_PRIVILEGES = 0x0020
+    $TOKEN_QUERY = 0x0008
+    $SE_PRIVILEGE_ENABLED = 0x0002
+
+    $hToken = [IntPtr]::Zero
+    [Advapi32]::OpenProcessToken($token, $TOKEN_ADJUST_PRIVILEGES -bor $TOKEN_QUERY, [ref]$hToken) | Out-Null
+    $luid = New-Object Advapi32+LUID
+    [Advapi32]::LookupPrivilegeValue($null, $priv, [ref]$luid) | Out-Null
+    $tp = New-Object Advapi32+TOKEN_PRIVILEGES
+    $tp.PrivilegeCount = 1
+    $tp.Privileges = New-Object Advapi32+LUID_AND_ATTRIBUTES
+    $tp.Privileges.Luid = $luid
+    $tp.Privileges.Attributes = $SE_PRIVILEGE_ENABLED
+    [Advapi32]::AdjustTokenPrivileges($hToken, $false, [ref]$tp, 0, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+}
+
+Enable-SeDebugPrivilege
+
+# Import EmptyWorkingSet
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class MemCleaner {
+    [DllImport("psapi.dll", SetLastError=true)]
+    public static extern bool EmptyWorkingSet(IntPtr hProcess);
+}
+"@
+
+# Processes to ALWAYS skip (critical system)
+$protected = @('csrss','smss','lsass','wininit','services','winlogon','dwm','explorer','Registry','MemCompression')
+
+# Optional: Add your own exclusions here
+$userExcludes = @('chrome','firefox','msedge','steam','discord','obs')  # Edit as needed
+
+$minMemoryMB = 50  # Only target processes using at least this much WS
+
+Write-Host "Scanning processes and trimming large working sets..." -ForegroundColor Cyan
+
+$before = Get-Process | Where-Object {$_.WorkingSet64 -gt 0} | Measure-Object -Property WorkingSet64 -Sum
+$processes = Get-Process | Where-Object {
+    $_.WorkingSet64 -gt ($minMemoryMB * 1MB) -and
+    $protected -notcontains $_.ProcessName -and
+    $userExcludes -notcontains $_.ProcessName
+} | Sort-Object WorkingSet64 -Descending
+
+$freedCount = 0
+$totalFreedBytes = 0
+
+foreach ($proc in $processes) {
+    try {
+        $wsBefore = $proc.WorkingSet64
+        $handle = $proc.Handle
+        if ($handle -eq $null) { $proc.Handle = (Get-Process -Id $proc.Id).Handle }  # Ensure handle is opened
+        
+        $result = [MemCleaner]::EmptyWorkingSet($handle)
+        if ($result) {
+            $proc.Refresh()
+            $freed = $wsBefore - $proc.WorkingSet64
+            if ($freed -gt 1MB) {  # Only count meaningful reductions
+                $freedCount++
+                $totalFreedBytes += $freed
+                Write-Host "[OK] $($proc.ProcessName) (PID $($proc.Id)) - freed ~$([math]::Round($freed/1MB)) MB" -ForegroundColor Green
+            }
+        }
+    } catch {
+        # Silently skip access denied (common even with SeDebug)
+    }
+}
+
+$after = Get-Process | Where-Object {$_.WorkingSet64 -gt 0} | Measure-Object -Property WorkingSet64 -Sum
+$actualSystemFreed = $before.Sum - $after.Sum
+
+Write-Host "`nDone: Successfully trimmed $freedCount large processes." -ForegroundColor Cyan
+Write-Host "Estimated freed from targeted processes: ~$([math]::Round($totalFreedBytes/1MB)) MB"
+Write-Host "System-wide working set reduction: ~$([math]::Round($actualSystemFreed/1MB)) MB`n"
+
+if ($freedCount -eq 0) {
+    Write-Host "Tip: If nothing was freed, your system likely didn't have much trimmable memory - which is normal and healthy." -ForegroundColor Yellow
+}
